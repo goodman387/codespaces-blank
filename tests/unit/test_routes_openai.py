@@ -64,6 +64,21 @@ class TestVerifyApiKey:
         print(f"Checking: HTTPException with status 401...")
         assert exc_info.value.status_code == 401
         assert "Invalid or missing API Key" in exc_info.value.detail
+
+    @pytest.mark.asyncio
+    async def test_raw_api_key_from_dependency_returns_true(self):
+        """
+        What it does: Verifies that the raw API key value returned by the
+        dependency is accepted.
+        Purpose: Match the actual Authorization header parsing used by FastAPI.
+        """
+        print("Setup: Creating raw API key value...")
+
+        print("Action: Calling verify_api_key with raw key...")
+        result = await verify_api_key(PROXY_API_KEY)
+
+        print(f"Comparing result: Expected True, Got {result}")
+        assert result is True
     
     @pytest.mark.asyncio
     async def test_missing_api_key_raises_401(self):
@@ -96,18 +111,18 @@ class TestVerifyApiKey:
         assert exc_info.value.status_code == 401
     
     @pytest.mark.asyncio
-    async def test_key_without_bearer_prefix_raises_401(self):
+    async def test_invalid_raw_api_key_raises_401(self):
         """
-        What it does: Verifies that API key without Bearer prefix is rejected.
-        Purpose: Ensure proper Authorization header format is required.
+        What it does: Verifies that an invalid raw API key is rejected.
+        Purpose: Ensure the dependency accepts only the configured key.
         """
-        print("Setup: API key without Bearer prefix...")
-        wrong_format = PROXY_API_KEY  # Without "Bearer "
-        
+        print("Setup: Invalid raw API key...")
+        wrong_format = "wrong_key_12345"
+
         print("Action: Calling verify_api_key...")
         with pytest.raises(HTTPException) as exc_info:
             await verify_api_key(wrong_format)
-        
+
         print(f"Checking: HTTPException with status 401...")
         assert exc_info.value.status_code == 401
     

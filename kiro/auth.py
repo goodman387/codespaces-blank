@@ -372,6 +372,21 @@ class KiroAuthManager:
                 logger.debug(f"Failed to auto-detect API region from profile ARN: {e}")
 
             conn.close()
+
+            # Social login tokens (Google/GitHub/Microsoft via kirocli:social:token)
+            # CANNOT be refreshed through AWS SSO OIDC even though a device-registration
+            # with client_id/client_secret exists in the same DB. Forcing AWS_SSO_OIDC
+            # here causes a futile refresh that returns 400 invalid_grant and surfaces to
+            # the client as an HTTP 500 "high demand"/token-expired error. Social tokens
+            # are rotated only by kiro-cli itself, so route them through KIRO_DESKTOP.
+            if self._sqlite_token_key == "kirocli:social:token" and \
+                    self._auth_type == AuthType.AWS_SSO_OIDC:
+                self._auth_type = AuthType.KIRO_DESKTOP
+                logger.info(
+                    "Social login token detected; overriding auth type to KIRO_DESKTOP "
+                    "(AWS SSO OIDC refresh would fail with invalid_grant)."
+                )
+
             logger.info(f"Credentials loaded from SQLite database: {db_path}")
             
         except sqlite3.Error as e:
@@ -704,11 +719,48 @@ class KiroAuthManager:
             "Content-Type": "application/json",
             "User-Agent": f"KiroIDE-0.7.45-{self._fingerprint}",
         }
-        
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(self._refresh_url, json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
+
+        # Retry with exponential backoff on transient upstream errors
+        # (429 rate-limit, 502/503/504 from auth gateway).
+        import asyncio
+        last_exc = None
+        for attempt in range(5):
+            try:
+                async with httpx.AsyncClient(timeout=30) as client:
+                    response = await client.post(self._refresh_url, json=payload, headers=headers)
+                    if response.status_code in (429, 502, 503, 504):
+                        # Transient — back off and retry.
+                        wait = 2 ** attempt + 0.5  # 1.5s, 2.5s, 4.5s, 8.5s, 16.5s
+                        logger.warning(
+                            f"Auth refresh got HTTP {response.status_code} "
+                            f"(attempt {attempt+1}/5), retrying in {wait:.1f}s"
+                        )
+                        await asyncio.sleep(wait)
+                        continue
+                    response.raise_for_status()
+                    data = response.json()
+                    break
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in (429, 502, 503, 504) and attempt < 4:
+                    wait = 2 ** attempt + 0.5
+                    logger.warning(f"Auth refresh transient {e.response.status_code} — retry in {wait:.1f}s")
+                    await asyncio.sleep(wait)
+                    last_exc = e
+                    continue
+                raise
+            except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
+                if attempt < 4:
+                    wait = 2 ** attempt + 0.5
+                    logger.warning(f"Auth refresh network err {type(e).__name__} — retry in {wait:.1f}s")
+                    await asyncio.sleep(wait)
+                    last_exc = e
+                    continue
+                raise
+        else:
+            # All retries exhausted
+            if last_exc:
+                raise last_exc
+            raise ValueError("Auth refresh failed after 5 attempts")
         
         new_access_token = data.get("accessToken")
         new_refresh_token = data.get("refreshToken")
@@ -748,29 +800,47 @@ class KiroAuthManager:
         
         Strategy: Try with current in-memory token first. If it fails with 400
         (invalid_request - token was invalidated by kiro-cli re-login), reload
-        credentials from SQLite and retry once.
+        credentials from SQLite and retry.
         
-        This approach handles both scenarios:
-        1. Container successfully refreshed token (uses in-memory token)
-        2. kiro-cli re-login invalidated token (reloads from SQLite on failure)
+        For transient errors (429/502/503/504/network), the inner refresh has
+        its own exponential backoff retry loop.
         
         Endpoint: https://oidc.{region}.amazonaws.com/token
-        Method: POST
-        Content-Type: application/x-www-form-urlencoded
-        Body: grant_type=refresh_token&client_id=...&client_secret=...&refresh_token=...
         
         Raises:
             ValueError: If required credentials are not set
-            httpx.HTTPError: On HTTP request error
+            httpx.HTTPError: On HTTP request error after all retries
         """
         try:
             await self._do_aws_sso_oidc_refresh()
         except httpx.HTTPStatusError as e:
-            # 400 = invalid_request, likely stale token after kiro-cli re-login
+            # 400 = invalid_grant — token was rotated by kiro-cli, reload SQLite
+            # and retry up to 3 times with short delay (kiro-cli might still be
+            # writing the new token).
             if e.response.status_code == 400 and self._sqlite_db:
-                logger.warning("Token refresh failed with 400, reloading credentials from SQLite and retrying...")
-                self._load_credentials_from_sqlite(self._sqlite_db)
-                await self._do_aws_sso_oidc_refresh()
+                import asyncio
+                last_exc: Optional[Exception] = e
+                for attempt in range(3):
+                    wait = 0.5 + attempt * 1.5  # 0.5s, 2.0s, 3.5s
+                    logger.warning(
+                        f"Token refresh got 400 invalid_grant (attempt {attempt+1}/3), "
+                        f"reloading credentials from SQLite and retrying in {wait:.1f}s..."
+                    )
+                    await asyncio.sleep(wait)
+                    try:
+                        self._load_credentials_from_sqlite(self._sqlite_db)
+                    except Exception as load_err:
+                        logger.warning(f"SQLite reload failed: {load_err}")
+                    try:
+                        await self._do_aws_sso_oidc_refresh()
+                        return  # success
+                    except httpx.HTTPStatusError as retry_err:
+                        last_exc = retry_err
+                        if retry_err.response.status_code != 400:
+                            raise
+                # All 3 attempts failed
+                if last_exc:
+                    raise last_exc
             else:
                 raise
     
@@ -821,27 +891,59 @@ class KiroAuthManager:
         # Log request details (without secrets) for debugging
         logger.debug(f"AWS SSO OIDC refresh request: url={url}, sso_region={sso_region}, "
                      f"api_region={self._region}, client_id={self._client_id[:8]}...")
-        
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(url, json=payload, headers=headers)
-            
-            # Log response details for debugging (especially on errors)
-            if response.status_code != 200:
-                error_body = response.text
-                logger.error(f"AWS SSO OIDC refresh failed: status={response.status_code}, "
-                             f"body={error_body}")
-                # Try to parse AWS error for more details
-                try:
-                    error_json = response.json()
-                    error_code = error_json.get("error", "unknown")
-                    error_desc = error_json.get("error_description", "no description")
-                    logger.error(f"AWS SSO OIDC error details: error={error_code}, "
-                                 f"description={error_desc}")
-                except Exception:
-                    pass  # Body wasn't JSON, already logged as text
-                response.raise_for_status()
-            
-            result = response.json()
+
+        # Retry transient errors (429 rate-limit, 5xx, network) with exponential backoff.
+        import asyncio
+        last_exc: Optional[Exception] = None
+        result = None
+        for attempt in range(5):
+            try:
+                async with httpx.AsyncClient(timeout=30) as client:
+                    response = await client.post(url, json=payload, headers=headers)
+
+                    if response.status_code in (429, 502, 503, 504):
+                        wait = 2 ** attempt + 0.5
+                        logger.warning(
+                            f"AWS SSO OIDC refresh got HTTP {response.status_code} "
+                            f"(attempt {attempt+1}/5), retrying in {wait:.1f}s"
+                        )
+                        await asyncio.sleep(wait)
+                        continue
+
+                    if response.status_code != 200:
+                        error_body = response.text
+                        logger.error(f"AWS SSO OIDC refresh failed: status={response.status_code}, "
+                                     f"body={error_body}")
+                        try:
+                            error_json = response.json()
+                            error_code = error_json.get("error", "unknown")
+                            error_desc = error_json.get("error_description", "no description")
+                            logger.error(f"AWS SSO OIDC error details: error={error_code}, "
+                                         f"description={error_desc}")
+                        except Exception:
+                            pass
+                        response.raise_for_status()
+
+                    result = response.json()
+                    break  # success
+            except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
+                if attempt < 4:
+                    wait = 2 ** attempt + 0.5
+                    logger.warning(
+                        f"AWS SSO OIDC refresh network error {type(e).__name__}: {e} — "
+                        f"retry in {wait:.1f}s"
+                    )
+                    await asyncio.sleep(wait)
+                    last_exc = e
+                    continue
+                raise
+        else:
+            if last_exc:
+                raise last_exc
+            raise ValueError("AWS SSO OIDC refresh failed after 5 transient retries")
+
+        if result is None:
+            raise ValueError("AWS SSO OIDC refresh did not produce a result")
         
         # AWS SSO OIDC CreateToken API returns camelCase fields
         new_access_token = result.get("accessToken")
@@ -918,6 +1020,19 @@ class KiroAuthManager:
                         )
                         return self._access_token
                     else:
+                        # Last resort: kiro-cli (running concurrently) may have just
+                        # persisted a fresh access_token to SQLite while our refresh
+                        # was racing it. Re-read SQLite one final time before giving up.
+                        try:
+                            self._load_credentials_from_sqlite(self._sqlite_db)
+                        except Exception as reload_err:
+                            logger.warning(f"Final SQLite reload failed: {reload_err}")
+                        if self._access_token and not self.is_token_expired():
+                            logger.info(
+                                "Final SQLite reload provided a fresh access_token "
+                                "(kiro-cli rotated it concurrently)."
+                            )
+                            return self._access_token
                         raise ValueError(
                             "Token expired and refresh failed. "
                             "Please run 'kiro-cli login' to refresh your credentials."

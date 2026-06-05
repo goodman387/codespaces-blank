@@ -89,6 +89,21 @@ class TestVerifyAnthropicApiKey:
         
         print(f"Checking: HTTPException with status 401...")
         assert exc_info.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_raw_authorization_token_returns_true(self):
+        """
+        What it does: Verifies that the raw Authorization token value returned
+        by FastAPI is accepted for Anthropic compatibility.
+        Purpose: Match the actual header parsing behavior.
+        """
+        print("Setup: Creating raw Authorization token...")
+
+        print("Action: Calling verify_anthropic_api_key with raw token...")
+        result = await verify_anthropic_api_key(x_api_key=None, authorization=PROXY_API_KEY)
+
+        print(f"Comparing result: Expected True, Got {result}")
+        assert result is True
     
     @pytest.mark.asyncio
     async def test_invalid_bearer_token_raises_401(self):

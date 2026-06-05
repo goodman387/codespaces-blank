@@ -76,6 +76,25 @@ def _get_raw_env_value(var_name: str, env_file: str = ".env") -> Optional[str]:
     
     return None
 
+
+def _normalize_path(raw_path: Optional[str]) -> str:
+    """Normalize a path string and expand `~` for cross-platform compatibility."""
+    if not raw_path:
+        return ""
+    return str(Path(raw_path).expanduser())
+
+
+def _detect_default_kiro_cli_db_file() -> str:
+    """Return the first existing default kiro-cli SQLite database path."""
+    for candidate in (
+        Path("~/.local/share/kiro-cli/data.sqlite3"),
+        Path("~/.local/share/amazon-q/data.sqlite3"),
+    ):
+        expanded = candidate.expanduser()
+        if expanded.exists():
+            return str(expanded)
+    return ""
+
 # ==================================================================================================
 # Server Settings
 # ==================================================================================================
@@ -151,13 +170,15 @@ REGION: str = os.getenv("KIRO_REGION", "us-east-1")
 # (e.g., \a in path D:\Projects\adolf is interpreted as bell character)
 _raw_creds_file = _get_raw_env_value("KIRO_CREDS_FILE") or os.getenv("KIRO_CREDS_FILE", "")
 # Normalize path for cross-platform compatibility
-KIRO_CREDS_FILE: str = str(Path(_raw_creds_file)) if _raw_creds_file else ""
+KIRO_CREDS_FILE: str = _normalize_path(_raw_creds_file)
 
 # Path to kiro-cli SQLite database (optional, for AWS SSO OIDC authentication)
 # Default location: ~/.local/share/kiro-cli/data.sqlite3 (Linux/macOS)
 # or ~/.local/share/amazon-q/data.sqlite3 (amazon-q-developer-cli)
+# If the env var is not set, the gateway automatically uses the first existing
+# default database path so logged-in kiro-cli sessions work out of the box.
 _raw_cli_db_file = _get_raw_env_value("KIRO_CLI_DB_FILE") or os.getenv("KIRO_CLI_DB_FILE", "")
-KIRO_CLI_DB_FILE: str = str(Path(_raw_cli_db_file)) if _raw_cli_db_file else ""
+KIRO_CLI_DB_FILE: str = _normalize_path(_raw_cli_db_file) or _detect_default_kiro_cli_db_file()
 
 # Disable SQLite write-back (read-only mode)
 # When enabled, gateway will only read from kiro-cli database without modifying it.
@@ -219,6 +240,9 @@ BASE_RETRY_DELAY: float = 1.0
 HIDDEN_MODELS: Dict[str, str] = {
     # Claude 3.7 Sonnet - legacy model, maps to "auto" on new runtime endpoint
     # "claude-3.7-sonnet": "auto",
+    # Claude Opus 4.8 - functional on upstream but not yet in /ListAvailableModels.
+    # Expose it so clients (Codex) find its metadata and stop warning.
+    "claude-opus-4.8": "claude-opus-4.8",
 }
 
 # ==================================================================================================
@@ -248,6 +272,20 @@ HIDDEN_MODELS: Dict[str, str] = {
 # Default: {"auto-kiro": "auto"} to avoid Cursor IDE conflict
 MODEL_ALIASES: Dict[str, str] = {
     "auto-kiro": "auto",  # Default alias to avoid Cursor's "auto" model conflict
+    # --- Claude Code support ---------------------------------------------------
+    # Claude Code ships hard-coded long model IDs (e.g. claude-opus-4-1-20250805)
+    # that are NOT valid Kiro model IDs, so upstream rejects them with
+    # "Invalid model ID". Map every Claude Code default to a real Kiro model so
+    # Claude Code works out of the box regardless of which name it sends.
+    "claude-opus-4-1-20250805": "claude-opus-4.8",
+    "claude-opus-4-20250514": "claude-opus-4.8",
+    "claude-opus-4-5": "claude-opus-4.8",
+    "claude-sonnet-4-5-20250929": "claude-sonnet-4.5",
+    "claude-sonnet-4-20250514": "claude-sonnet-4.5",
+    "claude-3-5-haiku-20241022": "claude-haiku-4.5",
+    "claude-3-5-sonnet-20241022": "claude-sonnet-4.5",
+    # Generic fallbacks Claude Code may use for its small/fast model slot.
+    "claude-3-5-haiku-latest": "claude-haiku-4.5",
 }
 
 # Models to hide from /v1/models endpoint.
@@ -282,6 +320,7 @@ FALLBACK_MODELS: List[Dict[str, str]] = [
     {"modelId": "claude-opus-4.5"},
     {"modelId": "claude-opus-4.6"},
     {"modelId": "claude-opus-4.7"},
+    {"modelId": "claude-opus-4.8"},
     {"modelId": "deepseek-3.2"},
     {"modelId": "glm-5"},
     {"modelId": "minimax-m2.1"},

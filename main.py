@@ -477,26 +477,54 @@ async def lifespan(app: FastAPI):
     # Determine start index from state.json
     start_index = app.state.account_manager._current_account_index
     
-    # Try to initialize accounts (full circle)
+    # Try to initialize accounts (full circle).
+    # Retry with backoff: the token in SQLite can be transiently expired when
+    # kiro-cli (which OWNS token rotation for social/Google logins) hasn't yet
+    # persisted a fresh one. The gateway cannot refresh a social token itself
+    # (only kiro-cli can), so on startup we must simply WAIT until kiro-cli
+    # writes a valid token to SQLite. Crashing instead makes the watchdog
+    # respawn us into the same gap and tears down active streams.
+    #
+    # Defaults: 20 attempts, fixed 6s gap = up to ~2 min of patient waiting,
+    # which comfortably covers a kiro-cli rotation cycle.
+    import os as _os
+    STARTUP_INIT_MAX_ATTEMPTS = int(_os.environ.get("KIRO_STARTUP_INIT_ATTEMPTS", "20"))
+    STARTUP_INIT_BACKOFF = float(_os.environ.get("KIRO_STARTUP_INIT_BACKOFF", "6.0"))
+    STARTUP_INIT_BACKOFF_MAX = float(_os.environ.get("KIRO_STARTUP_INIT_BACKOFF_MAX", "6.0"))
     initialized = False
-    
-    for i in range(len(all_accounts)):
-        current_index = (start_index + i) % len(all_accounts)
-        account_id = all_accounts[current_index]
-        
-        logger.info(f"Attempting to initialize account: {account_id}")
-        
-        success = await app.state.account_manager._initialize_account(account_id)
-        
-        if success:
-            logger.info(f"Successfully initialized account: {account_id}")
-            initialized = True
+
+    for attempt in range(1, STARTUP_INIT_MAX_ATTEMPTS + 1):
+        for i in range(len(all_accounts)):
+            current_index = (start_index + i) % len(all_accounts)
+            account_id = all_accounts[current_index]
+
+            logger.info(f"Attempting to initialize account: {account_id} (attempt {attempt}/{STARTUP_INIT_MAX_ATTEMPTS})")
+
+            success = await app.state.account_manager._initialize_account(account_id)
+
+            if success:
+                logger.info(f"Successfully initialized account: {account_id}")
+                initialized = True
+                break
+            else:
+                logger.warning(f"Failed to initialize account: {account_id}")
+
+        if initialized:
             break
-        else:
-            logger.warning(f"Failed to initialize account: {account_id}")
-    
+
+        if attempt < STARTUP_INIT_MAX_ATTEMPTS:
+            delay = min(STARTUP_INIT_BACKOFF * attempt, STARTUP_INIT_BACKOFF_MAX)
+            logger.warning(
+                f"No account initialized on attempt {attempt} "
+                f"(token may be mid-rotation by kiro-cli) — retrying in {delay:.0f}s"
+            )
+            await asyncio.sleep(delay)
+            # _initialize_account() constructs a fresh KiroAuthManager which
+            # re-reads the SQLite token on each attempt, so the next loop will
+            # pick up a freshly-persisted token automatically.
+
     if not initialized:
-        logger.error("Failed to initialize any account. Check your credentials.")
+        logger.error("Failed to initialize any account after retries. Check your credentials.")
         raise RuntimeError("Failed to initialize any account")
     
     # Save initial state

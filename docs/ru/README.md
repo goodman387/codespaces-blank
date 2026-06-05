@@ -634,7 +634,43 @@ print(response.content)
 ```
 
 </details>
+### Hero CLI
 
+<details>
+<summary>🔧 Как подключить Hero CLI к этому прокси</summary>
+
+1. **Сначала запустите шлюз**
+   ```bash
+   python main.py
+   ```
+
+2. **Убедитесь, что в `.env` есть минимум следующее:**
+   ```env
+   PROXY_API_KEY="ваш-секретный-ключ"
+   ```
+
+   > Это **не API-ключ Kiro CLI**. Это **ключ доступа к вашему прокси-серверу**.
+   > Креды Kiro CLI подхватываются автоматически из `kiro-cli` (например, через `~/.local/share/kiro-cli/data.sqlite3`).
+
+3. **В Hero CLI настройте OpenAI-совместимый endpoint:**
+   - `base_url`: `http://localhost:8000/v1`
+   - `api_key`: `ваш-секретный-ключ` из `PROXY_API_KEY`
+
+4. **Если Hero CLI поддерживает переменные окружения**, можно использовать так:
+   ```bash
+   export OPENAI_BASE_URL="http://localhost:8000/v1"
+   export OPENAI_API_KEY="ваш-секретный-ключ"
+   ```
+
+5. **Проверьте соединение:**
+   ```bash
+   curl http://localhost:8000/v1/models \
+     -H "Authorization: Bearer ваш-секретный-ключ"
+   ```
+
+Если ответ придёт с модельным списком, значит Hero CLI уже может обращаться к прокси.
+
+</details>
 ### Anthropic API
 
 <details>

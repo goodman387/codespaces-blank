@@ -94,11 +94,11 @@ async def verify_anthropic_api_key(
     # Check x-api-key first (Anthropic native)
     if x_api_key and x_api_key == PROXY_API_KEY:
         return True
-    
-    # Fall back to Authorization: Bearer
-    if authorization and authorization == f"Bearer {PROXY_API_KEY}":
+
+    # Fall back to Authorization: Bearer or raw token (FastAPI may pass the raw value)
+    if authorization and (authorization == PROXY_API_KEY or authorization == f"Bearer {PROXY_API_KEY}"):
         return True
-    
+
     logger.warning("Access attempt with invalid API key (Anthropic endpoint)")
     raise HTTPException(
         status_code=401,

@@ -27,7 +27,10 @@ Contains all API endpoints:
 """
 
 import json
+import time
+import uuid
 from datetime import datetime, timezone
+from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, Security
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -43,6 +46,9 @@ from kiro.models_openai import (
     OpenAIModel,
     ModelList,
     ChatCompletionRequest,
+    ChatMessage,
+    Tool,
+    ToolFunction,
 )
 from kiro.auth import KiroAuthManager, AuthType
 from kiro.cache import ModelInfoCache
@@ -65,22 +71,30 @@ except ImportError:
 api_key_header = APIKeyHeader(name="Authorization", auto_error=False)
 
 
+def _is_valid_proxy_auth_value(auth_header: Optional[str]) -> bool:
+    """Accept both raw keys and strict bearer-formatted Authorization headers."""
+    if not auth_header:
+        return False
+    return auth_header == PROXY_API_KEY or auth_header == f"Bearer {PROXY_API_KEY}"
+
+
 async def verify_api_key(auth_header: str = Security(api_key_header)) -> bool:
     """
     Verify API key in Authorization header.
-    
-    Expects format: "Bearer {PROXY_API_KEY}"
-    
+
+    Accepts either the raw API key value (as returned by APIKeyHeader)
+    or the full "Bearer {PROXY_API_KEY}" header string.
+
     Args:
         auth_header: Authorization header value
-    
+
     Returns:
         True if key is valid
-    
+
     Raises:
         HTTPException: 401 if key is invalid or missing
     """
-    if not auth_header or auth_header != f"Bearer {PROXY_API_KEY}":
+    if not _is_valid_proxy_auth_value(auth_header):
         logger.warning("Access attempt with invalid API key.")
         raise HTTPException(status_code=401, detail="Invalid or missing API Key")
     return True
@@ -153,8 +167,383 @@ async def get_models(request: Request):
         )
         for model_id in available_model_ids
     ]
-    
+
     return ModelList(data=openai_models)
+
+
+def _responses_content_to_text(content: Any) -> str:
+    """Extract plain text from Responses API content parts."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text") or part.get("output") or ""
+                if text:
+                    parts.append(str(text))
+        return "\n".join(parts)
+    return str(content)
+
+
+def _responses_input_to_chat_messages(payload: Dict[str, Any]) -> List[ChatMessage]:
+    """Convert Responses API input items to Chat Completions messages."""
+    messages: List[ChatMessage] = []
+    instructions = payload.get("instructions")
+    if instructions:
+        messages.append(ChatMessage(role="system", content=str(instructions)))
+
+    response_input = payload.get("input", [])
+    if isinstance(response_input, str):
+        messages.append(ChatMessage(role="user", content=response_input))
+        return messages
+
+    for item in response_input if isinstance(response_input, list) else []:
+        if not isinstance(item, dict):
+            continue
+
+        item_type = item.get("type")
+        if item_type == "message":
+            role = item.get("role", "user")
+            if role == "developer":
+                role = "system"
+            messages.append(ChatMessage(
+                role=role,
+                content=_responses_content_to_text(item.get("content"))
+            ))
+        elif item_type == "function_call":
+            call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex}"
+            # When Codex replays an earlier MCP tool call in the input, the
+            # name is split into ``namespace`` + ``name`` (e.g. namespace=
+            # "mcp__pd__", name="pd_versions"). The flattened tools list we
+            # advertise to the model uses the joined form ``mcp__pd__pd_versions``,
+            # so re-join here to keep the assistant history consistent.
+            raw_name = item.get("name", "")
+            ns = item.get("namespace") or ""
+            joined_name = f"{ns}{raw_name}" if ns and not raw_name.startswith(ns) else raw_name
+            messages.append(ChatMessage(
+                role="assistant",
+                content=None,
+                tool_calls=[{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": joined_name,
+                        "arguments": item.get("arguments", "{}"),
+                    },
+                }],
+            ))
+        elif item_type == "function_call_output":
+            messages.append(ChatMessage(
+                role="tool",
+                tool_call_id=item.get("call_id") or item.get("id"),
+                content=_responses_content_to_text(item.get("output")),
+            ))
+
+    if not messages:
+        messages.append(ChatMessage(role="user", content=""))
+    return messages
+
+
+def _responses_tools_to_chat_tools(payload: Dict[str, Any]) -> Optional[List[Tool]]:
+    """Convert Responses API function tools to Chat Completions tools.
+
+    Codex 0.133+ groups MCP tools into ``namespace`` entries, e.g.
+
+        {"type": "namespace", "name": "mcp__pd__",
+         "tools": [{"type": "function", "name": "subfinder", ...}, ...]}
+
+    Chat Completions has no notion of namespace, so we flatten the tree by
+    concatenating ``namespace_name + tool_name`` (the namespace name already
+    ends with "__"). When the model later returns a tool call with that
+    full name, Codex matches it back to the MCP server/tool.
+    """
+    converted_tools: List[Tool] = []
+
+    def _emit(name: Optional[str], description: Optional[str],
+              parameters: Optional[Dict[str, Any]]) -> None:
+        if not name:
+            return
+        converted_tools.append(Tool(
+            type="function",
+            function=ToolFunction(
+                name=name,
+                description=description,
+                parameters=parameters or {},
+            ),
+        ))
+
+    for tool in payload.get("tools") or []:
+        if not isinstance(tool, dict):
+            continue
+        ttype = tool.get("type")
+        if ttype == "function":
+            _emit(tool.get("name"), tool.get("description"), tool.get("parameters"))
+        elif ttype == "namespace":
+            ns_name = tool.get("name") or ""
+            for inner in tool.get("tools") or []:
+                if not isinstance(inner, dict) or inner.get("type") != "function":
+                    continue
+                inner_name = inner.get("name") or ""
+                # Join namespace + tool with exactly one "__" separator.
+                # Codex 0.135 emits the namespace WITHOUT a trailing "__"
+                # (e.g. "mcp__playwright"), whereas older builds included it
+                # ("mcp__playwright__"). Plain concat on the new format produced
+                # broken names like "mcp__playwrightbrowser_navigate", which the
+                # MCP router could not match -> "unsupported call". Normalise so
+                # we always advertise "mcp__playwright__browser_navigate".
+                if ns_name:
+                    sep = "" if ns_name.endswith("__") else "__"
+                    full_name = f"{ns_name}{sep}{inner_name}"
+                else:
+                    full_name = inner_name
+                _emit(full_name, inner.get("description"), inner.get("parameters"))
+        # Other types (web_search, image_generation, ...) are not function
+        # tools in Chat Completions terms — silently skipped, like before.
+    return converted_tools or None
+
+
+def _chat_completion_to_response(chat_payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a Chat Completions response to a Responses API response."""
+    response_id = f"resp_{uuid.uuid4().hex}"
+    created_at = int(time.time())
+    model = chat_payload.get("model", "unknown")
+    choice = (chat_payload.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    output: List[Dict[str, Any]] = []
+
+    content = message.get("content")
+    if content:
+        item_id = f"msg_{uuid.uuid4().hex}"
+        output.append({
+            "id": item_id,
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{
+                "type": "output_text",
+                "text": str(content),
+                "annotations": [],
+            }],
+        })
+
+    for tool_call in message.get("tool_calls") or []:
+        function = tool_call.get("function") or {}
+        call_id = tool_call.get("id") or f"call_{uuid.uuid4().hex}"
+        full_name = function.get("name", "")
+        # Reverse the namespace flattening: when the tool name is shaped like
+        # ``<namespace>__<tool>`` (e.g. ``mcp__pd__pd_versions``), split it
+        # back into a ``namespace`` field + tool ``name``. Codex's MCP router
+        # matches the original (namespace, name) pair from its tools list.
+        emit_name = full_name
+        emit_namespace: Optional[str] = None
+        if full_name.startswith("mcp__"):
+            rest = full_name[len("mcp__"):]
+            sep = rest.find("__")
+            if sep > 0:
+                server = rest[:sep]
+                tool_name = rest[sep + 2 :]
+                if tool_name:
+                    emit_namespace = f"mcp__{server}__"
+                    emit_name = tool_name
+        item = {
+            "id": f"fc_{uuid.uuid4().hex}",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call_id,
+            "name": emit_name,
+            "arguments": function.get("arguments", "{}"),
+        }
+        if emit_namespace:
+            item["namespace"] = emit_namespace
+        output.append(item)
+
+    usage = chat_payload.get("usage") or {}
+    input_tokens = usage.get("prompt_tokens", 0)
+    output_tokens = usage.get("completion_tokens", 0)
+    total_tokens = usage.get("total_tokens", input_tokens + output_tokens)
+
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": "completed",
+        "error": None,
+        "incomplete_details": None,
+        "instructions": None,
+        "max_output_tokens": None,
+        "model": model,
+        "output": output,
+        "parallel_tool_calls": False,
+        "previous_response_id": None,
+        "reasoning": None,
+        "store": False,
+        "temperature": None,
+        "text": {"format": {"type": "text"}},
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": None,
+        "truncation": "disabled",
+        "usage": {
+            "input_tokens": input_tokens,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": output_tokens,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": total_tokens,
+        },
+    }
+
+
+def _responses_sse(event_name: str, data: Dict[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+async def _stream_response_events(response_payload: Dict[str, Any]) -> AsyncGenerator[str, None]:
+    """Stream a completed Responses API payload as Responses API SSE events."""
+    response_id = response_payload["id"]
+    yield _responses_sse("response.created", {
+        "type": "response.created",
+        "response": {**response_payload, "status": "in_progress", "output": []},
+    })
+
+    for output_index, item in enumerate(response_payload.get("output") or []):
+        item_id = item["id"]
+        if item.get("type") == "message":
+            in_progress_item = {**item, "status": "in_progress", "content": []}
+            yield _responses_sse("response.output_item.added", {
+                "type": "response.output_item.added",
+                "response_id": response_id,
+                "output_index": output_index,
+                "item": in_progress_item,
+            })
+            part = item["content"][0]
+            empty_part = {**part, "text": ""}
+            yield _responses_sse("response.content_part.added", {
+                "type": "response.content_part.added",
+                "response_id": response_id,
+                "item_id": item_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "part": empty_part,
+            })
+            yield _responses_sse("response.output_text.delta", {
+                "type": "response.output_text.delta",
+                "response_id": response_id,
+                "item_id": item_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "delta": part.get("text", ""),
+            })
+            yield _responses_sse("response.output_text.done", {
+                "type": "response.output_text.done",
+                "response_id": response_id,
+                "item_id": item_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "text": part.get("text", ""),
+            })
+            yield _responses_sse("response.content_part.done", {
+                "type": "response.content_part.done",
+                "response_id": response_id,
+                "item_id": item_id,
+                "output_index": output_index,
+                "content_index": 0,
+                "part": part,
+            })
+        elif item.get("type") == "function_call":
+            in_progress_item = {**item, "status": "in_progress", "arguments": ""}
+            yield _responses_sse("response.output_item.added", {
+                "type": "response.output_item.added",
+                "response_id": response_id,
+                "output_index": output_index,
+                "item": in_progress_item,
+            })
+            yield _responses_sse("response.function_call_arguments.delta", {
+                "type": "response.function_call_arguments.delta",
+                "response_id": response_id,
+                "item_id": item_id,
+                "output_index": output_index,
+                "delta": item.get("arguments", "{}"),
+            })
+            yield _responses_sse("response.function_call_arguments.done", {
+                "type": "response.function_call_arguments.done",
+                "response_id": response_id,
+                "item_id": item_id,
+                "output_index": output_index,
+                "arguments": item.get("arguments", "{}"),
+            })
+
+        yield _responses_sse("response.output_item.done", {
+            "type": "response.output_item.done",
+            "response_id": response_id,
+            "output_index": output_index,
+            "item": item,
+        })
+
+    yield _responses_sse("response.completed", {
+        "type": "response.completed",
+        "response": response_payload,
+    })
+    yield "data: [DONE]\n\n"
+
+
+@router.post("/v1/responses", dependencies=[Depends(verify_api_key)])
+async def responses(request: Request):
+    """Responses API compatibility endpoint for Codex CLI."""
+    payload = await request.json()
+    logger.info(f"Request to /v1/responses (model={payload.get('model')}, stream={payload.get('stream')})")
+
+    # Diagnostic: how many tools / namespaces did Codex actually send?
+    # If this shows 0 mcp namespaces, the client never registered MCP tools
+    # for the thread -> "unsupported call" is client-side, not gateway-side.
+    try:
+        _tools = payload.get("tools") or []
+        _ns = [t.get("name") for t in _tools if isinstance(t, dict) and t.get("type") == "namespace"]
+        _fns = [t.get("name") for t in _tools if isinstance(t, dict) and t.get("type") == "function"]
+        logger.info(f"/v1/responses tools: {len(_tools)} total | namespaces={_ns} | functions={_fns[:8]}")
+    except Exception as _e:
+        logger.warning(f"tool-count diag failed: {_e}")
+
+    # Optional debug dump (set KIRO_DUMP_RESPONSES=/path/to/dir to enable)
+    import os as _os
+    _dump_dir = _os.environ.get("KIRO_DUMP_RESPONSES")
+    if _dump_dir:
+        try:
+            _os.makedirs(_dump_dir, exist_ok=True)
+            import time as _t
+            _path = _os.path.join(_dump_dir, f"{int(_t.time()*1000)}-req.json")
+            with open(_path, "w") as _f:
+                json.dump(payload, _f, indent=2, default=str)
+            logger.info(f"dumped Responses request to {_path}")
+        except Exception as _e:
+            logger.warning(f"dump failed: {_e}")
+
+    chat_request = ChatCompletionRequest(
+        model=payload["model"],
+        messages=_responses_input_to_chat_messages(payload),
+        stream=False,
+        max_tokens=payload.get("max_output_tokens"),
+        tools=_responses_tools_to_chat_tools(payload),
+        tool_choice=payload.get("tool_choice"),
+        parallel_tool_calls=payload.get("parallel_tool_calls"),
+    )
+
+    chat_response = await chat_completions(request, chat_request)
+    if not isinstance(chat_response, JSONResponse):
+        raise HTTPException(status_code=500, detail="Unexpected streaming response from chat adapter")
+
+    chat_payload = json.loads(chat_response.body.decode("utf-8"))
+    if chat_response.status_code >= 400:
+        return JSONResponse(status_code=chat_response.status_code, content=chat_payload)
+
+    response_payload = _chat_completion_to_response(chat_payload)
+    if payload.get("stream", False):
+        return StreamingResponse(_stream_response_events(response_payload), media_type="text/event-stream")
+    return JSONResponse(content=response_payload)
 
 
 @router.post("/v1/chat/completions", dependencies=[Depends(verify_api_key)])

@@ -513,6 +513,28 @@ class TestKiroCliDbFileConfig:
             # Path should be constructable (doesn't raise exception)
             assert str(path) == config_module.KIRO_CLI_DB_FILE
 
+    def test_kiro_cli_db_file_auto_detects_default_path(self):
+        """
+        What it does: Verifies auto-detection of the default kiro-cli database path.
+        Purpose: Ensure startup works when the CLI database is in the standard location.
+        """
+        import importlib
+        import kiro.config as config_module
+        from pathlib import Path
+
+        default_db = Path("~/.local/share/kiro-cli/data.sqlite3").expanduser()
+
+        with patch.dict(os.environ, {"KIRO_CLI_DB_FILE": ""}, clear=False):
+            with patch("kiro.config._get_raw_env_value", return_value=None):
+                with patch("kiro.config.Path.exists", autospec=True) as mock_exists:
+                    mock_exists.side_effect = lambda self: str(self) == str(default_db)
+
+                    try:
+                        importlib.reload(config_module)
+                        assert config_module.KIRO_CLI_DB_FILE == str(default_db)
+                    finally:
+                        importlib.reload(config_module)
+
 
 class TestFallbackModelsConfig:
     """Tests for FALLBACK_MODELS configuration."""
